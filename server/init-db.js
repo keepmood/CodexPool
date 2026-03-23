@@ -103,6 +103,22 @@ async function createTables() {
   `);
 }
 
+async function createIndexes() {
+  const indexes = [
+    'CREATE INDEX IF NOT EXISTS idx_accounts_is_current ON accounts (is_current)',
+    'CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts (status)',
+    'CREATE INDEX IF NOT EXISTS idx_logs_created_at ON logs (created_at)',
+    'CREATE INDEX IF NOT EXISTS idx_logs_level ON logs (level)',
+    'CREATE INDEX IF NOT EXISTS idx_logs_account_id ON logs (account_id)',
+    'CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks (created_at)',
+    'CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status)',
+    'CREATE INDEX IF NOT EXISTS idx_tasks_assigned_account_id ON tasks (assigned_account_id)',
+  ];
+  for (const sql of indexes) {
+    await pool.query(sql);
+  }
+}
+
 async function seedAccounts() {
   const [rows] = await pool.query('SELECT COUNT(*) AS count FROM accounts');
   if (rows[0].count > 0) {
@@ -211,7 +227,12 @@ async function seedSettings() {
 export async function initDatabase() {
   await ensureDatabase();
   await createTables();
-  await seedAccounts();
+  await createIndexes();
+
+  // 仅在非生产环境插入示例数据
+  if (process.env.NODE_ENV !== 'production') {
+    await seedAccounts();
+  }
   await seedSettings();
 }
 

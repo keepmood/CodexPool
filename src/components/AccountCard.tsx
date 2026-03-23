@@ -9,6 +9,7 @@ import { Account } from '@/types';
 import { api } from '@/lib/api';
 import { toast } from 'sonner';
 import { formatDistanceToNow, differenceInDays, differenceInHours } from 'date-fns';
+import { useI18n } from '@/lib/i18n';
 
 interface AccountCardProps {
   account: Account;
@@ -19,8 +20,15 @@ interface AccountCardProps {
 }
 
 type AuthInfo = Awaited<ReturnType<typeof api.getAccountAuthInfo>>;
-type CodexUsage = Awaited<ReturnType<typeof api.getCodexUsage>>;
-type LiveUsage = Awaited<ReturnType<typeof api.refreshCodexUsage>>;
+
+interface LiveUsageData {
+  ok: boolean;
+  error?: string;
+  fetched_at?: string;
+  plan_type?: string | null;
+  primary?: { used_percent: number; window_minutes: number; resets_at: string | null } | null;
+  secondary?: { used_percent: number; window_minutes: number; resets_at: string | null } | null;
+}
 
 const statusBorderClass: Record<Account['status'], string> = {
   active: 'status-border-active',
@@ -44,18 +52,6 @@ const typeBadge: Record<Account['auth_type'], { label: string; className: string
   free: { label: 'FREE', className: 'bg-muted/30 text-muted-foreground border-muted/50' },
 };
 
-/** 距过期时间的友好描述 + 颜色 */
-function tokenExpiryInfo(expiresAt: string | undefined) {
-  if (!expiresAt) return null;
-  const exp = new Date(expiresAt);
-  const now = new Date();
-  if (exp < now) return { label: 'Token 已过期', color: 'text-destructive' };
-  const days = differenceInDays(exp, now);
-  const hours = differenceInHours(exp, now);
-  if (days >= 1) return { label: `Token 还剩 ${days} 天`, color: days <= 3 ? 'text-warning' : 'text-primary' };
-  return { label: `Token 还剩 ${hours} 小时`, color: 'text-destructive' };
-}
-
 /** 进度条颜色 */
 function barColor(pct: number) {
   if (pct >= 80) return 'bg-destructive';
@@ -66,16 +62,27 @@ function barColor(pct: number) {
 export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }: AccountCardProps) {
   const sb = statusBadge[account.status];
   const tb = typeBadge[account.auth_type];
+  const { t, dateLocale } = useI18n();
 
   const [authInfo, setAuthInfo] = useState<AuthInfo | null>(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [usageResult, setUsageResult] = useState<Awaited<ReturnType<typeof api.checkAccountUsage>> | null>(null);
   const [checkingUsage, setCheckingUsage] = useState(false);
-  const [codexUsage, setCodexUsage] = useState<CodexUsage | null>(null);
-  const [loadingCodexUsage, setLoadingCodexUsage] = useState(false);
-  const [liveUsage, setLiveUsage] = useState<LiveUsage | null>(null);
+  const [liveUsage, setLiveUsage] = useState<LiveUsageData | null>(null);
   const [fetchingLive, setFetchingLive] = useState(false);
   const [showEmail, setShowEmail] = useState(false);
+
+  /** 距过期时间的友好描述 + 颜色 */
+  function tokenExpiryInfo(expiresAt: string | undefined) {
+    if (!expiresAt) return null;
+    const exp = new Date(expiresAt);
+    const now = new Date();
+    if (exp < now) return { label: t('card.tokenExpired'), color: 'text-destructive' };
+    const days = differenceInDays(exp, now);
+    const hours = differenceInHours(exp, now);
+    if (days >= 1) return { label: t('card.tokenDaysLeft', { days }), color: days <= 3 ? 'text-warning' : 'text-primary' };
+    return { label: t('card.tokenHoursLeft', { hours }), color: 'text-destructive' };
+  }
 
   const fetchAuthInfo = async () => {
     setLoadingInfo(true);
@@ -89,54 +96,44 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
     }
   };
 
-  const handleCheckUsage = async () => {
+  // 合并：检测可用性 + 刷新用量（一次 Codex API 调用搞定）
+  const handleRefreshLiveUsage = async () => {
+    setFetchingLive(true);
     setCheckingUsage(true);
     setUsageResult(null);
     try {
       const result = await api.checkAccountUsage(account.id);
       setUsageResult(result);
+
       if (result.ok) {
-        toast.success(`${account.account_id} 可用`);
+        setLiveUsage({
+          ok: true,
+          fetched_at: result.fetched_at,
+          plan_type: result.plan_type,
+          primary: result.primary,
+          secondary: result.secondary,
+        });
+        toast.success(`${account.account_id} ${t('card.codexAvailable')} (5h=${result.primary?.used_percent ?? '?'}%)`);
       } else if (result.rate_limited) {
-        toast.warning(`${account.account_id} 已触发速率限制`);
+        if (result.primary || result.secondary) {
+          setLiveUsage({
+            ok: false, error: 'rate_limited',
+            fetched_at: result.fetched_at,
+            primary: result.primary,
+            secondary: result.secondary,
+          });
+        }
+        toast.warning(`${account.account_id} ${t('card.codexRateLimited')}`);
       } else if (result.status === 401) {
-        toast.error(`${account.account_id} Token 已失效，请重新登录`);
+        toast.error(`${account.account_id} ${t('card.tokenInvalid')}`);
       } else {
-        toast.error(`${account.account_id} 检测失败: ${result.error ?? 'Unknown'}`);
-      }
-    } catch (e) {
-      toast.error('检测请求失败');
-    } finally {
-      setCheckingUsage(false);
-    }
-  };
-
-  const fetchCodexUsage = async () => {
-    setLoadingCodexUsage(true);
-    try {
-      const data = await api.getCodexUsage();
-      setCodexUsage(data);
-    } catch {
-      setCodexUsage(null);
-    } finally {
-      setLoadingCodexUsage(false);
-    }
-  };
-
-  const handleRefreshLiveUsage = async () => {
-    setFetchingLive(true);
-    try {
-      const result = await api.refreshCodexUsage(account.id);
-      if (result.ok) {
-        setLiveUsage(result);
-        toast.success('用量数据已更新');
-      } else {
-        toast.error(`获取用量失败: ${result.error ?? 'unknown'}`);
+        toast.error(`${account.account_id}: ${result.error ?? t('card.checkFailed')}`);
       }
     } catch {
-      toast.error('请求失败');
+      toast.error(t('card.checkFailed'));
     } finally {
       setFetchingLive(false);
+      setCheckingUsage(false);
     }
   };
 
@@ -174,11 +171,11 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
         </div>
         <div className="flex items-center gap-1">
           <button
-            onClick={() => { fetchAuthInfo(); if (account.is_current) fetchCodexUsage(); }}
+            onClick={() => { fetchAuthInfo(); if (account.is_current) handleRefreshLiveUsage(); }}
             className="h-6 w-6 flex items-center justify-center rounded hover:bg-secondary/50 text-muted-foreground"
-            title="刷新账号信息"
+            title={t('card.refreshInfo')}
           >
-            <RefreshCw className={`h-3 w-3 ${loadingInfo || loadingCodexUsage ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3 w-3 ${loadingInfo ? 'animate-spin' : ''}`} />
           </button>
           <DropdownMenu>
             <DropdownMenuTrigger className="h-6 w-6 flex items-center justify-center rounded hover:bg-secondary/50 text-muted-foreground">
@@ -197,7 +194,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
       {/* 邮箱 + Auth 状态 */}
       <div className="mb-3">
         {loadingInfo ? (
-          <p className="text-[11px] text-muted-foreground">读取账号信息...</p>
+          <p className="text-[11px] text-muted-foreground">{t('card.readingInfo')}</p>
         ) : hasAuthFile ? (
           <div className="space-y-0.5">
             <div className="flex items-center gap-1">
@@ -210,7 +207,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
               <button
                 onClick={() => setShowEmail(v => !v)}
                 className="h-4 w-4 flex items-center justify-center rounded hover:bg-secondary/50 text-muted-foreground shrink-0"
-                title={showEmail ? '隐藏邮箱' : '显示邮箱'}
+                title={showEmail ? t('card.hideEmail') : t('card.showEmail')}
               >
                 {showEmail ? <EyeOff className="h-2.5 w-2.5" /> : <Eye className="h-2.5 w-2.5" />}
               </button>
@@ -227,8 +224,8 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
             <AlertCircle className="h-3 w-3 text-destructive shrink-0" />
             <p className="text-[11px] text-destructive">
               {authInfo?.error === 'auth_file_not_found'
-                ? `Auth 文件不存在: ${authInfo.path}`
-                : 'Auth 文件读取失败'}
+                ? `${t('card.authNotFound')}: ${authInfo.path}`
+                : t('card.authReadFail')}
             </p>
           </div>
         )}
@@ -239,13 +236,13 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
         <div className="space-y-1.5 mb-3 text-[11px]">
           {authInfo.usage.message_cap != null && (
             <div className="flex justify-between">
-              <span className="text-muted-foreground">5h 用量上限</span>
-              <span className="text-foreground">{authInfo.usage.message_cap} 条</span>
+              <span className="text-muted-foreground">{t('card.5hUsageCap')}</span>
+              <span className="text-foreground">{authInfo.usage.message_cap}</span>
             </div>
           )}
           {authInfo.usage.message_cap_rollover && (
             <div className="text-[10px] text-muted-foreground">
-              重置时间：{new Date(authInfo.usage.message_cap_rollover).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+              {t('card.resetTime')}：{new Date(authInfo.usage.message_cap_rollover).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
             </div>
           )}
         </div>
@@ -253,21 +250,20 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
 
       {/* Codex 用量（实时 API 数据） */}
       {(() => {
-        const usage = liveUsage?.ok ? liveUsage : (codexUsage?.found ? codexUsage : null);
-        const isLive = liveUsage?.ok;
-        const primary = isLive ? liveUsage.primary : (codexUsage?.found ? codexUsage.primary : null);
-        const secondary = isLive ? liveUsage.secondary : (codexUsage?.found ? codexUsage.secondary : null);
-        const fetchedAt = isLive ? liveUsage.fetched_at : codexUsage?.recorded_at;
+        const isLive = liveUsage?.ok || (liveUsage && 'primary' in liveUsage);
+        const primary = liveUsage?.primary ?? null;
+        const secondary = liveUsage?.secondary ?? null;
+        const fetchedAt = liveUsage?.fetched_at;
 
         return (
           <div className="mb-3 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] text-muted-foreground font-medium uppercase tracking-wide">Codex 用量</span>
+              <span className="text-[10px] text-muted-foreground font-medium uppercase tracking-wide">{t('card.codexUsage')}</span>
               <div className="flex items-center gap-1.5">
                 {fetchedAt && (
                   <span className="text-[9px] text-muted-foreground">
-                    {isLive ? '实时 · ' : '旧数据 · '}
-                    {formatDistanceToNow(new Date(fetchedAt), { addSuffix: true })}
+                    {isLive ? `${t('card.live')} · ` : `${t('card.stale')} · `}
+                    {formatDistanceToNow(new Date(fetchedAt), { addSuffix: true, locale: dateLocale })}
                   </span>
                 )}
                 {account.is_current && (
@@ -275,7 +271,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
                     onClick={handleRefreshLiveUsage}
                     disabled={fetchingLive}
                     className="h-4 w-4 flex items-center justify-center rounded hover:bg-secondary/50 text-muted-foreground"
-                    title="实时刷新用量（消耗极少 token）"
+                    title={t('card.refreshLive')}
                   >
                     <RefreshCw className={`h-2.5 w-2.5 ${fetchingLive ? 'animate-spin' : ''}`} />
                   </button>
@@ -284,16 +280,16 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
             </div>
 
             {fetchingLive ? (
-              <p className="text-[11px] text-muted-foreground">正在刷新...</p>
+              <p className="text-[11px] text-muted-foreground">{t('card.refreshing')}</p>
             ) : !primary && !secondary ? (
               <div className="flex items-center justify-between">
-                <p className="text-[11px] text-muted-foreground">暂无数据</p>
+                <p className="text-[11px] text-muted-foreground">{t('card.noData')}</p>
                 {account.is_current && (
                   <button
                     onClick={handleRefreshLiveUsage}
                     className="text-[10px] text-primary hover:underline"
                   >
-                    点击获取实时数据
+                    {t('card.clickToFetch')}
                   </button>
                 )}
               </div>
@@ -302,7 +298,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
                 {primary && (
                   <div className="space-y-0.5">
                     <div className="flex justify-between text-[11px]">
-                      <span className="text-muted-foreground">5小时窗口</span>
+                      <span className="text-muted-foreground">{t('card.5hWindow')}</span>
                       <span className={primary.used_percent >= 80 ? 'text-destructive font-medium' : primary.used_percent >= 50 ? 'text-warning font-medium' : 'text-foreground'}>
                         {primary.used_percent.toFixed(1)}%
                       </span>
@@ -312,7 +308,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
                     </div>
                     {primary.resets_at && (
                       <p className="text-[10px] text-muted-foreground">
-                        重置：{new Date(primary.resets_at) < new Date() ? '已重置' : formatDistanceToNow(new Date(primary.resets_at), { addSuffix: true })}
+                        {t('card.resetTime')}：{new Date(primary.resets_at) < new Date() ? t('card.resetDone') : formatDistanceToNow(new Date(primary.resets_at), { addSuffix: true, locale: dateLocale })}
                       </p>
                     )}
                   </div>
@@ -320,7 +316,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
                 {secondary && (
                   <div className="space-y-0.5">
                     <div className="flex justify-between text-[11px]">
-                      <span className="text-muted-foreground">本周用量</span>
+                      <span className="text-muted-foreground">{t('card.weeklyUsage')}</span>
                       <span className={secondary.used_percent >= 80 ? 'text-destructive font-medium' : secondary.used_percent >= 50 ? 'text-warning font-medium' : 'text-foreground'}>
                         {secondary.used_percent.toFixed(1)}%
                       </span>
@@ -330,7 +326,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
                     </div>
                     {secondary.resets_at && (
                       <p className="text-[10px] text-muted-foreground">
-                        重置：{new Date(secondary.resets_at) < new Date() ? '已重置' : formatDistanceToNow(new Date(secondary.resets_at), { addSuffix: true })}
+                        {t('card.resetTime')}：{new Date(secondary.resets_at) < new Date() ? t('card.resetDone') : formatDistanceToNow(new Date(secondary.resets_at), { addSuffix: true, locale: dateLocale })}
                       </p>
                     )}
                   </div>
@@ -341,68 +337,36 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
         );
       })()}
 
-      {/* 用量检测区 */}
+      {/* 检测按钮（合并：检测可用性 + 刷新用量） */}
       <div className="mb-3">
         <Button
           variant="outline"
           size="sm"
           className="w-full h-7 text-[11px] gap-1.5"
-          onClick={handleCheckUsage}
-          disabled={checkingUsage}
+          onClick={handleRefreshLiveUsage}
+          disabled={fetchingLive}
         >
-          <Zap className={`h-3 w-3 ${checkingUsage ? 'animate-pulse' : ''}`} />
-          {checkingUsage ? '检测中...' : '检测可用性'}
+          <Zap className={`h-3 w-3 ${fetchingLive ? 'animate-pulse' : ''}`} />
+          {fetchingLive ? t('card.checking') : t('card.checkAvailability')}
         </Button>
 
         {usageResult && (
-          <div className={`mt-2 rounded-md px-3 py-2 text-[11px] space-y-1 ${
+          <div className={`mt-2 rounded-md px-3 py-2 text-[11px] ${
             usageResult.ok ? 'bg-primary/5 border border-primary/20' :
-            usageResult.rate_limited ? 'bg-warning/10 border border-warning/20' :
+            usageResult.rate_limited ? 'bg-destructive/10 border border-destructive/20' :
             'bg-destructive/10 border border-destructive/20'
           }`}>
-            {/* 状态行 */}
             <div className="flex items-center gap-1.5 font-medium">
               {usageResult.ok ? (
-                <><CheckCircle2 className="h-3 w-3 text-primary" /><span className="text-primary">账号可用</span></>
+                <><CheckCircle2 className="h-3 w-3 text-primary" /><span className="text-primary">{t('card.codexAvailable')}</span></>
               ) : usageResult.rate_limited ? (
-                <><AlertCircle className="h-3 w-3 text-warning" /><span className="text-warning">已触发速率限制</span></>
+                <><AlertCircle className="h-3 w-3 text-destructive" /><span className="text-destructive">{t('card.codexRateLimited')}</span></>
               ) : usageResult.status === 401 ? (
-                <><AlertCircle className="h-3 w-3 text-destructive" /><span className="text-destructive">Token 已失效</span></>
+                <><AlertCircle className="h-3 w-3 text-destructive" /><span className="text-destructive">{t('card.tokenInvalid')}</span></>
               ) : (
-                <><AlertCircle className="h-3 w-3 text-destructive" /><span className="text-destructive">{usageResult.error ?? '检测失败'}</span></>
+                <><AlertCircle className="h-3 w-3 text-destructive" /><span className="text-destructive">{usageResult.error ?? t('card.checkFailed')}</span></>
               )}
             </div>
-
-            {/* Rate limit headers */}
-            {usageResult.rate_limit && (
-              <div className="space-y-0.5 text-muted-foreground">
-                {usageResult.rate_limit.remaining_requests != null && (
-                  <div className="flex justify-between">
-                    <span>剩余请求数</span>
-                    <span className={`font-medium ${
-                      Number(usageResult.rate_limit.remaining_requests) === 0 ? 'text-destructive' :
-                      Number(usageResult.rate_limit.remaining_requests) < 10 ? 'text-warning' : 'text-primary'
-                    }`}>
-                      {usageResult.rate_limit.remaining_requests}
-                      {usageResult.rate_limit.limit_requests ? ` / ${usageResult.rate_limit.limit_requests}` : ''}
-                    </span>
-                  </div>
-                )}
-                {usageResult.rate_limit.reset_requests && (
-                  <div className="flex justify-between">
-                    <span>限额重置</span>
-                    <span>{usageResult.rate_limit.reset_requests}</span>
-                  </div>
-                )}
-                {usageResult.rate_limit.remaining_requests == null && usageResult.ok && (
-                  <span className="text-[10px]">（OpenAI 未返回限额数据，但账号可正常使用）</span>
-                )}
-              </div>
-            )}
-
-            {usageResult.retry_after && (
-              <div className="text-warning">冷却时间：{usageResult.retry_after}s</div>
-            )}
           </div>
         )}
       </div>
@@ -411,14 +375,14 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
       <div className="flex gap-3 text-[10px] text-muted-foreground mb-3">
         <Tooltip>
           <TooltipTrigger>
-            Last Req: {formatDistanceToNow(new Date(account.last_request_at), { addSuffix: true })}
+            {t('card.lastReq')}: {formatDistanceToNow(new Date(account.last_request_at), { addSuffix: true, locale: dateLocale })}
           </TooltipTrigger>
           <TooltipContent className="text-xs">{new Date(account.last_request_at).toLocaleString()}</TooltipContent>
         </Tooltip>
         {authInfo?.last_refresh && (
           <Tooltip>
             <TooltipTrigger>
-              Token 刷新: {formatDistanceToNow(new Date(authInfo.last_refresh), { addSuffix: true })}
+              {t('card.tokenRefresh')}: {formatDistanceToNow(new Date(authInfo.last_refresh), { addSuffix: true, locale: dateLocale })}
             </TooltipTrigger>
             <TooltipContent className="text-xs">{new Date(authInfo.last_refresh).toLocaleString()}</TooltipContent>
           </Tooltip>
@@ -429,17 +393,17 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
       {/* Warning Banners */}
       {account.status === 'error' && (
         <div className="mt-3 -mx-4 -mb-4 px-4 py-2 bg-destructive/10 border-t border-destructive/20 text-[11px] text-destructive">
-          ⚠ 账号需要检查 — auth 状态异常
+          {t('card.errorWarning')}
         </div>
       )}
       {account.status === 'rate_limited' && (
         <div className="mt-3 -mx-4 -mb-4 px-4 py-2 bg-warning/10 border-t border-warning/20 text-[11px] text-warning">
-          ⚠ 已触发速率限制 — 冷却中
+          {t('card.rateLimitWarning')}
         </div>
       )}
       {hasAuthFile && expiry?.color === 'text-destructive' && account.status !== 'error' && (
         <div className="mt-3 -mx-4 -mb-4 px-4 py-2 bg-destructive/10 border-t border-destructive/20 text-[11px] text-destructive">
-          ⚠ {expiry.label}，请重新登录
+          {expiry.label}{t('card.tokenExpireWarning')}
         </div>
       )}
     </motion.div>

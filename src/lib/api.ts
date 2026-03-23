@@ -35,6 +35,10 @@ export const api = {
     rate_limited?: boolean;
     retry_after?: string | null;
     error?: string;
+    fetched_at?: string;
+    plan_type?: string | null;
+    primary?: { used_percent: number; window_minutes: number; resets_at: string | null } | null;
+    secondary?: { used_percent: number; window_minutes: number; resets_at: string | null } | null;
     rate_limit?: {
       limit_requests?: string | null;
       remaining_requests?: string | null;
@@ -61,10 +65,11 @@ export const api = {
   createTask: (payload: { description: string; priority: Task['priority']; account: string }) => request<Task>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   batchRetryTasks: (ids: string[]) => request<{ updated: number }>('/api/tasks/batch-retry', { method: 'POST', body: JSON.stringify({ ids }) }),
   batchCancelTasks: (ids: string[]) => request<{ deleted: number }>('/api/tasks/batch-cancel', { method: 'POST', body: JSON.stringify({ ids }) }),
-  listLogs: (params?: { level?: string; account?: string }) => {
+  listLogs: (params?: { level?: string; account?: string; limit?: number }) => {
     const search = new URLSearchParams();
     if (params?.level) search.set('level', params.level);
     if (params?.account) search.set('account', params.account);
+    if (params?.limit) search.set('limit', String(params.limit));
     const suffix = search.toString() ? `?${search.toString()}` : '';
     return request<LogEntry[]>(`/api/logs${suffix}`);
   },
@@ -74,6 +79,7 @@ export const api = {
   rotateNow: () => request<Account>('/api/actions/rotate', { method: 'POST' }),
   pauseAll: () => request<void>('/api/actions/pause-all', { method: 'POST' }),
   healthCheck: () => request<{ ok: boolean; totalAccounts: number }>('/api/actions/health-check', { method: 'POST' }),
+  restartOpenClaw: () => request<{ ok: boolean; method?: string; reason?: string; note?: string }>('/api/actions/restart-openclaw', { method: 'POST' }),
   refreshCodexUsage: (id: string) => request<{
     ok: boolean;
     error?: string;

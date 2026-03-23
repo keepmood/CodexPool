@@ -6,20 +6,24 @@ import { AccountCard } from './AccountCard';
 import { FilterBar } from './FilterBar';
 import { AddAccountDialog } from './AddAccountDialog';
 import { Button } from '@/components/ui/button';
-import { api } from '@/lib/api';
 import { toast } from 'sonner';
+import { useI18n } from '@/lib/i18n';
 
 interface AccountGridProps {
   accounts: Account[];
-  onAccountsChange: (accounts: Account[]) => void;
+  onAction: (action: 'setActive' | 'pause' | 'reset', id: string) => void;
+  onRemove: (id: string) => void;
+  onAccountAdded: () => void;
+  onClearAll: () => void;
 }
 
-export function AccountGrid({ accounts, onAccountsChange }: AccountGridProps) {
+export function AccountGrid({ accounts, onAction, onRemove, onAccountAdded, onClearAll }: AccountGridProps) {
   const [filter, setFilter] = useState<AccountStatus | 'all'>('all');
   const [search, setSearch] = useState('');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [lastRefresh, setLastRefresh] = useState(new Date());
   const [clearingAll, setClearingAll] = useState(false);
+  const { t } = useI18n();
 
   const activeCount = accounts.filter(a => a.status === 'active').length;
 
@@ -30,44 +34,36 @@ export function AccountGrid({ accounts, onAccountsChange }: AccountGridProps) {
   });
 
   const handleSetActive = (id: string) => {
-    onAccountsChange(accounts.map(a => ({ ...a, is_current: a.id === id, status: a.id === id ? 'active' as const : a.status === 'active' ? 'idle' as const : a.status })));
-    toast.success('账号已设为当前活跃');
+    onAction('setActive', id);
+    toast.success(t('toast.accountActive'));
   };
 
   const handlePause = (id: string) => {
-    onAccountsChange(accounts.map(a => a.id === id ? { ...a, status: 'idle' as const } : a));
-    toast.info('账号已暂停');
+    onAction('pause', id);
+    toast.info(t('toast.accountPaused'));
   };
 
   const handleReset = (id: string) => {
-    onAccountsChange(accounts.map(a => a.id === id ? { ...a, status: 'idle' as const, requests_this_minute: 0, tokens_used_percent: 0 } : a));
-    toast.success('账号已重置');
+    onAction('reset', id);
+    toast.success(t('toast.accountReset'));
   };
 
   const handleRemove = (id: string) => {
-    onAccountsChange(accounts.filter(a => a.id !== id));
-    toast.success('账号已删除');
-  };
-
-  const handleAccountAdded = (account: Account) => {
-    onAccountsChange([...accounts, account]);
+    onRemove(id);
+    toast.success(t('toast.accountRemoved'));
   };
 
   const handleClearAll = async () => {
     if (accounts.length === 0) {
-      toast.info('没有账号可以清空');
+      toast.info(t('toast.noAccountsToClear'));
       return;
     }
-    const confirmed = window.confirm(`确定要删除全部 ${accounts.length} 个账号吗？此操作不可撤销。`);
+    const confirmed = window.confirm(t('toast.confirmClear', { count: accounts.length }));
     if (!confirmed) return;
 
     setClearingAll(true);
     try {
-      await api.clearAllAccounts();
-      onAccountsChange([]);
-      toast.success('已清空所有账号');
-    } catch (error) {
-      toast.error((error as Error).message);
+      await onClearAll();
     } finally {
       setClearingAll(false);
     }
@@ -84,7 +80,7 @@ export function AccountGrid({ accounts, onAccountsChange }: AccountGridProps) {
         onSearchChange={setSearch}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
-        onRefresh={() => { setLastRefresh(new Date()); toast.info('Pool refreshed'); }}
+        onRefresh={() => { setLastRefresh(new Date()); toast.info(t('toast.poolRefreshed')); }}
         lastRefresh={lastRefresh}
         extraActions={
           accounts.length > 0 ? (
@@ -96,7 +92,7 @@ export function AccountGrid({ accounts, onAccountsChange }: AccountGridProps) {
               disabled={clearingAll}
             >
               <Trash2 className="h-3.5 w-3.5" />
-              {clearingAll ? '清空中...' : '清空全部'}
+              {clearingAll ? t('filter.clearing') : t('filter.clearAll')}
             </Button>
           ) : null
         }
@@ -121,7 +117,7 @@ export function AccountGrid({ accounts, onAccountsChange }: AccountGridProps) {
         </AnimatePresence>
 
         {/* Add Account Card */}
-        <AddAccountDialog onAccountAdded={handleAccountAdded} />
+        <AddAccountDialog onAccountAdded={onAccountAdded} />
       </div>
     </div>
   );

@@ -1,10 +1,10 @@
-import { useState } from 'react';
 import React from 'react';
 import { Search, RefreshCw, LayoutGrid, List } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { AccountStatus } from '@/types';
+import { useI18n } from '@/lib/i18n';
 
 interface FilterBarProps {
   activeCount: number;
@@ -33,11 +33,13 @@ export function FilterBar({
   activeCount, totalCount, selectedFilter, onFilterChange,
   searchQuery, onSearchChange, viewMode, onViewModeChange, onRefresh, lastRefresh, extraActions,
 }: FilterBarProps) {
+  const { t } = useI18n();
+
   return (
     <div className="flex items-center justify-between gap-3 p-4 border-b border-border/50 flex-wrap">
       <div className="flex items-center gap-3 flex-wrap">
         <Badge variant="outline" className="text-primary border-primary/30 bg-primary/5 text-[10px] h-5">
-          活跃: {activeCount} / {totalCount}
+          {t('filter.active')}: {activeCount} / {totalCount}
         </Badge>
         <div className="flex gap-1">
           {filters.map(f => (
@@ -60,7 +62,7 @@ export function FilterBar({
         <div className="relative">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
           <Input
-            placeholder="Search profiles..."
+            placeholder={t('filter.search')}
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             className="h-7 w-48 pl-8 text-xs bg-input border-border/50"
@@ -82,7 +84,7 @@ export function FilterBar({
         </div>
         <Button variant="outline" size="sm" className="h-7 text-xs" onClick={onRefresh}>
           <RefreshCw className="h-3 w-3 mr-1.5" />
-          Refresh Pool
+          {t('filter.refresh')}
         </Button>
         {extraActions}
       </div>
