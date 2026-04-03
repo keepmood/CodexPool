@@ -27,3 +27,8 @@ dist-ssr
 .env
 .env.local
 .env.*.local
+
+# Database files
+codex-pool.db
+.codex/
+.openclaw/
