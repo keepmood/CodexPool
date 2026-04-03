@@ -1,0 +1,26 @@
+# =========================
+# Profiles 定义
+# =========================
+[profiles.auto]
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+auto_execute = true
+auto_apply_patch = true
+allow_shell = true
+
+[profiles.safe]
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+auto_execute = false
+auto_apply_patch = false
+allow_shell = false
+
+[profiles.dev]
+approval_policy = "on-failure"
+sandbox_mode = "workspace-write"
+auto_execute = true
+auto_apply_patch = true
+allow_shell = true
+
+[preferences]
+language = "zh-CN"

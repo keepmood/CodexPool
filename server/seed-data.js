@@ -15,7 +15,6 @@ export function createSeedAccounts() {
     account_id: name,
     email: `${name.toLowerCase()}@codex.team`,
     auth_type: types[index],
-    auth_file_path: `~/.codex/auth/${name.toLowerCase()}.json`,
     status: statuses[index],
     is_current: index === 0,
     last_login_at: hoursAgo(index + 1),

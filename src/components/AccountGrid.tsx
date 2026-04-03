@@ -5,6 +5,7 @@ import { Account, AccountStatus } from '@/types';
 import { AccountCard } from './AccountCard';
 import { FilterBar } from './FilterBar';
 import { AddAccountDialog } from './AddAccountDialog';
+import { EditAccountDialog } from './EditAccountDialog';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { useI18n } from '@/lib/i18n';
@@ -15,14 +16,18 @@ interface AccountGridProps {
   onRemove: (id: string) => void;
   onAccountAdded: () => void;
   onClearAll: () => void;
+  onAccountUpdated: () => void;
+  onRefresh: () => Promise<unknown>;
 }
 
-export function AccountGrid({ accounts, onAction, onRemove, onAccountAdded, onClearAll }: AccountGridProps) {
+export function AccountGrid({ accounts, onAction, onRemove, onAccountAdded, onClearAll, onAccountUpdated, onRefresh }: AccountGridProps) {
   const [filter, setFilter] = useState<AccountStatus | 'all'>('all');
   const [search, setSearch] = useState('');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [lastRefresh, setLastRefresh] = useState(new Date());
   const [clearingAll, setClearingAll] = useState(false);
+  const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const [editDialogOpen, setEditDialogOpen] = useState(false);
   const { t } = useI18n();
 
   const activeCount = accounts.filter(a => a.status === 'active').length;
@@ -69,6 +74,23 @@ export function AccountGrid({ accounts, onAction, onRemove, onAccountAdded, onCl
     }
   };
 
+  const handleEdit = (account: Account) => {
+    setEditingAccount(account);
+    setEditDialogOpen(true);
+  };
+
+  const handleAccountUpdated = () => {
+    onAccountUpdated();
+    setEditDialogOpen(false);
+    setEditingAccount(null);
+  };
+
+  const handleRefresh = async () => {
+    await onRefresh();
+    setLastRefresh(new Date());
+    toast.info(t('toast.poolRefreshed'));
+  };
+
   return (
     <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
       <FilterBar
@@ -80,7 +102,7 @@ export function AccountGrid({ accounts, onAction, onRemove, onAccountAdded, onCl
         onSearchChange={setSearch}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
-        onRefresh={() => { setLastRefresh(new Date()); toast.info(t('toast.poolRefreshed')); }}
+        onRefresh={handleRefresh}
         lastRefresh={lastRefresh}
         extraActions={
           accounts.length > 0 ? (
@@ -112,6 +134,7 @@ export function AccountGrid({ accounts, onAction, onRemove, onAccountAdded, onCl
               onPause={handlePause}
               onReset={handleReset}
               onRemove={handleRemove}
+              onEdit={handleEdit}
             />
           ))}
         </AnimatePresence>
@@ -119,6 +142,13 @@ export function AccountGrid({ accounts, onAction, onRemove, onAccountAdded, onCl
         {/* Add Account Card */}
         <AddAccountDialog onAccountAdded={onAccountAdded} />
       </div>
+      
+      <EditAccountDialog
+        account={editingAccount}
+        open={editDialogOpen}
+        onOpenChange={setEditDialogOpen}
+        onAccountUpdated={handleAccountUpdated}
+      />
     </div>
   );
 }

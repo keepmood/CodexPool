@@ -1,13 +1,20 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import { AccountGrid } from '@/components/AccountGrid';
 import { Header } from '@/components/Header';
 import { LeftSidebar } from '@/components/LeftSidebar';
 import { RightSidebar } from '@/components/RightSidebar';
-import { AccountGrid } from '@/components/AccountGrid';
-import { DouyinPromo } from '@/components/DouyinPromo';
-import { Account, LogEntry, PoolSettings } from '@/types';
-import { toast } from 'sonner';
 import { api } from '@/lib/api';
+import {
+  clearAccountAuthInfoCache,
+  clearAccountListCache,
+  clearAccountTokenUsageCache,
+  ensureCacheVersion,
+  getAccountListCache,
+  setAccountListCache,
+} from '@/lib/cache';
 import { useI18n } from '@/lib/i18n';
+import { Account, LogEntry, PoolSettings } from '@/types';
 
 const Index = () => {
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -16,79 +23,129 @@ const Index = () => {
   const [loading, setLoading] = useState(true);
   const { t } = useI18n();
 
-  // Settings debounce：300ms 内多次变更只保存最后一次
   const settingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const loadDashboard = async () => {
+  const loadAccounts = useCallback(async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      const cachedAccounts = getAccountListCache();
+      if (cachedAccounts) {
+        setAccounts(cachedAccounts);
+        return cachedAccounts;
+      }
+    }
+
+    const nextAccounts = await api.listAccounts();
+    setAccounts(nextAccounts);
+    setAccountListCache(nextAccounts);
+    return nextAccounts;
+  }, []);
+
+  const refreshAccounts = useCallback(async () => {
+    const nextAccounts = await api.listAccounts();
+    setAccounts(nextAccounts);
+    setAccountListCache(nextAccounts);
+    return nextAccounts;
+  }, []);
+
+  const refreshDashboard = useCallback(async () => {
     const [nextAccounts, nextLogs, nextSettings] = await Promise.all([
       api.listAccounts(),
-      api.listLogs({ limit: 20 }), // 只拉最近 20 条给侧边栏用
+      api.listLogs({ limit: 20 }),
       api.getSettings(),
     ]);
+
     setAccounts(nextAccounts);
     setLogs(nextLogs);
     setSettings(nextSettings);
-  };
+    setAccountListCache(nextAccounts);
 
-  useEffect(() => {
-    loadDashboard()
-      .catch((error: Error) => toast.error(error.message))
-      .finally(() => setLoading(false));
+    return { nextAccounts, nextLogs, nextSettings };
   }, []);
 
-  // ── 自动轮询：每 30 秒静默刷新账号状态 + 日志 ──
   useEffect(() => {
-    const pollInterval = setInterval(() => {
-      loadDashboard().catch(() => {/* 静默失败，不打扰用户 */});
-    }, 30_000);
-    return () => clearInterval(pollInterval);
-  }, []);
+    ensureCacheVersion();
+
+    const bootstrap = async () => {
+      try {
+        await loadAccounts(false);
+
+        const [nextLogs, nextSettings] = await Promise.all([
+          api.listLogs({ limit: 20 }),
+          api.getSettings(),
+        ]);
+
+        setLogs(nextLogs);
+        setSettings(nextSettings);
+      } catch (error) {
+        console.error('Load dashboard error:', error);
+        toast.error((error as Error).message);
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    bootstrap();
+  }, [loadAccounts]);
 
   const currentAccount = accounts.find((account) => account.is_current);
-
-  // ── 账号操作：直接传 action，不再让父组件猜 ──
 
   const handleAccountAction = useCallback(async (action: 'setActive' | 'pause' | 'reset', id: string) => {
     try {
       await api.updateAccountAction(id, action);
-      await loadDashboard();
+
+      if (action === 'setActive') {
+        clearAccountTokenUsageCache(id);
+      } else if (action === 'reset') {
+        clearAccountTokenUsageCache(id);
+      } else if (action === 'pause') {
+        clearAccountTokenUsageCache(id);
+      }
+
+      await refreshAccounts();
     } catch (error) {
       toast.error((error as Error).message);
     }
-  }, []);
+  }, [refreshAccounts]);
 
   const handleAccountRemove = useCallback(async (id: string) => {
     try {
       await api.deleteAccount(id);
-      await loadDashboard();
+      clearAccountAuthInfoCache(id);
+      clearAccountTokenUsageCache(id);
+      await refreshDashboard();
     } catch (error) {
       toast.error((error as Error).message);
     }
-  }, []);
+  }, [refreshDashboard]);
 
   const handleAccountAdded = useCallback(async () => {
-    await loadDashboard();
-  }, []);
+    await refreshDashboard();
+  }, [refreshDashboard]);
+
+  const handleAccountUpdated = useCallback(async () => {
+    await refreshDashboard();
+  }, [refreshDashboard]);
 
   const handleClearAll = useCallback(async () => {
     try {
       await api.clearAllAccounts();
-      await loadDashboard();
+      clearAccountListCache();
+      clearAccountAuthInfoCache();
+      clearAccountTokenUsageCache();
+      await refreshDashboard();
       toast.success(t('toast.allCleared'));
     } catch (error) {
       toast.error((error as Error).message);
     }
-  }, [t]);
-
-  // ── Settings：debounce 保存 ──
+  }, [refreshDashboard, t]);
 
   const handleSettingsChange = useCallback((nextSettings: PoolSettings) => {
     setSettings(nextSettings);
-    // 清除之前的定时器
+
     if (settingsTimerRef.current) {
       clearTimeout(settingsTimerRef.current);
     }
-    // 300ms 后才真正发送请求
+
     settingsTimerRef.current = setTimeout(async () => {
       try {
         await api.updateSettings(nextSettings);
@@ -98,17 +155,19 @@ const Index = () => {
     }, 300);
   }, []);
 
-  // 清理定时器
   useEffect(() => {
     return () => {
-      if (settingsTimerRef.current) clearTimeout(settingsTimerRef.current);
+      if (settingsTimerRef.current) {
+        clearTimeout(settingsTimerRef.current);
+      }
     };
   }, []);
 
   const handleRotateNow = async () => {
     try {
       const account = await api.rotateNow();
-      await loadDashboard();
+      clearAccountTokenUsageCache(account.id);
+      await refreshAccounts();
       toast.success(`Rotated to ${account.account_id}`);
     } catch (error) {
       toast.error((error as Error).message);
@@ -118,7 +177,8 @@ const Index = () => {
   const handlePauseAll = async () => {
     try {
       await api.pauseAll();
-      await loadDashboard();
+      clearAccountTokenUsageCache();
+      await refreshDashboard();
       toast.warning('All accounts paused');
     } catch (error) {
       toast.error((error as Error).message);
@@ -128,7 +188,8 @@ const Index = () => {
   const handleHealthCheck = async () => {
     try {
       const result = await api.healthCheck();
-      await loadDashboard();
+      clearAccountTokenUsageCache();
+      await refreshDashboard();
       toast.success(`Health check completed for ${result.totalAccounts} accounts`);
     } catch (error) {
       toast.error((error as Error).message);
@@ -138,7 +199,7 @@ const Index = () => {
   const handleRestartOpenClaw = async () => {
     try {
       const result = await api.restartOpenClaw();
-      await loadDashboard();
+      await refreshDashboard();
       if (result.ok) {
         toast.success(`OpenClaw 已重载 (${result.method})`);
       } else {
@@ -155,7 +216,6 @@ const Index = () => {
 
   return (
     <div className="h-screen flex flex-col">
-      <DouyinPromo />
       <Header
         activeAccount={currentAccount?.account_id || 'None'}
         mode={settings.mode}
@@ -169,6 +229,8 @@ const Index = () => {
           onRemove={handleAccountRemove}
           onAccountAdded={handleAccountAdded}
           onClearAll={handleClearAll}
+          onAccountUpdated={handleAccountUpdated}
+          onRefresh={refreshDashboard}
         />
         <RightSidebar
           settings={settings}
@@ -177,6 +239,7 @@ const Index = () => {
           onPauseAll={handlePauseAll}
           onHealthCheck={handleHealthCheck}
           onRestartOpenClaw={handleRestartOpenClaw}
+          onRefresh={refreshDashboard}
         />
       </div>
     </div>

@@ -1,28 +1,40 @@
-import mysql from 'mysql2/promise';
-import { config } from './config.js';
+import { open } from 'sqlite';
+import sqlite3 from 'sqlite3';
 
-const connectionOptions = config.db.socketPath
-  ? {
-      user: config.db.user,
-      password: config.db.password,
-      database: config.db.database,
-      socketPath: config.db.socketPath,
+let db = null;
+
+export async function getDb() {
+  if (!db) {
+    db = await open({
+      filename: './codex-pool.db',
+      driver: sqlite3.Database
+    });
+  }
+  return db;
+}
+
+// 为了保持兼容性，仍然导出 pool 对象，但内部使用 SQLite
+export const pool = {
+  query: async (sql, params = []) => {
+    const database = await getDb();
+    const rows = await database.all(sql, params);
+    return [rows];
+  },
+  execute: async (sql, params = []) => {
+    const database = await getDb();
+    // 检查是否是 SELECT 语句
+    if (sql.trim().toUpperCase().startsWith('SELECT')) {
+      const rows = await database.all(sql, params);
+      return [rows];
+    } else {
+      const result = await database.run(sql, params);
+      return [result];
     }
-  : {
-      host: config.db.host,
-      port: config.db.port,
-      user: config.db.user,
-      password: config.db.password,
-      database: config.db.database,
-    };
-
-export const pool = mysql.createPool({
-  ...connectionOptions,
-  waitForConnections: true,
-  connectionLimit: 10,
-  connectTimeout: 10000,        // 连接超时 10 秒
-  acquireTimeout: 10000,        // 获取连接超时 10 秒
-  idleTimeout: 60000,           // 空闲连接 60 秒后释放
-  enableKeepAlive: true,        // 保持连接活跃
-  keepAliveInitialDelay: 30000, // 30 秒发送第一个 keepalive 包
-});
+  },
+  end: async () => {
+    if (db) {
+      await db.close();
+      db = null;
+    }
+  }
+};

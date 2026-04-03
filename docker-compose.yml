@@ -1,0 +1,22 @@
+services:
+  app:
+    build: .
+    container_name: codex-pool-manager
+    ports:
+      - "3001:3001"
+    volumes:
+      - app-data:/app/data
+      - ./codex-pool.db:/app/codex-pool.db
+      - ${HOME}/.codex:/root/.codex
+      - ${HOME}/.openclaw:/root/.openclaw
+    restart: always
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - FRONTEND_ORIGIN=http://localhost:3001
+      - PROXY_ENABLED=true
+      - PROXY_HOST=host.docker.internal
+      - PROXY_PORT=1087
+
+volumes:
+  app-data:

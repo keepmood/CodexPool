@@ -102,6 +102,7 @@ const translations = {
   'addAccount.type': { en: 'Account Type', zh: '账号类型' },
   'addAccount.authPath': { en: 'Auth File Path', zh: 'Auth 文件路径' },
   'addAccount.authPathRequired': { en: 'Auth file path is required', zh: '请输入 auth 文件路径' },
+  'addAccount.authFileRequired': { en: 'Please upload auth file', zh: '请上传认证文件' },
   'addAccount.authHint': { en: 'Login with codex login first, auth files are auto-generated', zh: '先用 codex login 登录各账号，auth 文件会自动生成' },
   'addAccount.cancel': { en: 'Cancel', zh: '取消' },
   'addAccount.submit': { en: 'Add Account', zh: '添加账号' },

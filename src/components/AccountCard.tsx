@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { MoreHorizontal, RefreshCw, AlertCircle, CheckCircle2, Clock, Zap, Eye, EyeOff } from 'lucide-react';
+import { MoreHorizontal, RefreshCw, AlertCircle, CheckCircle2, Clock, Zap, Eye, EyeOff, Pencil } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { Account } from '@/types';
+import { Account, AccountAuthInfo, AccountTokenUsage } from '@/types';
 import { api } from '@/lib/api';
+import { getAccountAuthInfoCache, getAccountTokenUsageCache, setAccountAuthInfoCache, setAccountTokenUsageCache } from '@/lib/cache';
 import { toast } from 'sonner';
 import { formatDistanceToNow, differenceInDays, differenceInHours } from 'date-fns';
 import { useI18n } from '@/lib/i18n';
@@ -17,17 +18,7 @@ interface AccountCardProps {
   onPause: (id: string) => void;
   onReset: (id: string) => void;
   onRemove: (id: string) => void;
-}
-
-type AuthInfo = Awaited<ReturnType<typeof api.getAccountAuthInfo>>;
-
-interface LiveUsageData {
-  ok: boolean;
-  error?: string;
-  fetched_at?: string;
-  plan_type?: string | null;
-  primary?: { used_percent: number; window_minutes: number; resets_at: string | null } | null;
-  secondary?: { used_percent: number; window_minutes: number; resets_at: string | null } | null;
+  onEdit: (account: Account) => void;
 }
 
 const statusBorderClass: Record<Account['status'], string> = {
@@ -59,16 +50,15 @@ function barColor(pct: number) {
   return 'bg-primary';
 }
 
-export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }: AccountCardProps) {
+export function AccountCard({ account, onSetActive, onPause, onReset, onRemove, onEdit }: AccountCardProps) {
   const sb = statusBadge[account.status];
   const tb = typeBadge[account.auth_type];
   const { t, dateLocale } = useI18n();
 
-  const [authInfo, setAuthInfo] = useState<AuthInfo | null>(null);
+  const [authInfo, setAuthInfo] = useState<AccountAuthInfo | null>(() => getAccountAuthInfoCache(account.id));
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [usageResult, setUsageResult] = useState<Awaited<ReturnType<typeof api.checkAccountUsage>> | null>(null);
-  const [checkingUsage, setCheckingUsage] = useState(false);
-  const [liveUsage, setLiveUsage] = useState<LiveUsageData | null>(null);
+  const [liveUsage, setLiveUsage] = useState<AccountTokenUsage | null>(() => getAccountTokenUsageCache(account.id));
   const [fetchingLive, setFetchingLive] = useState(false);
   const [showEmail, setShowEmail] = useState(false);
 
@@ -89,6 +79,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
     try {
       const info = await api.getAccountAuthInfo(account.id);
       setAuthInfo(info);
+      setAccountAuthInfoCache(account.id, info);
     } catch {
       setAuthInfo(null);
     } finally {
@@ -97,32 +88,18 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
   };
 
   // 合并：检测可用性 + 刷新用量（一次 Codex API 调用搞定）
-  const handleRefreshLiveUsage = async () => {
+  const handleRefreshLiveUsage = useCallback(async () => {
     setFetchingLive(true);
-    setCheckingUsage(true);
     setUsageResult(null);
     try {
       const result = await api.checkAccountUsage(account.id);
       setUsageResult(result);
+      setLiveUsage(result);
+      setAccountTokenUsageCache(account.id, result);
 
       if (result.ok) {
-        setLiveUsage({
-          ok: true,
-          fetched_at: result.fetched_at,
-          plan_type: result.plan_type,
-          primary: result.primary,
-          secondary: result.secondary,
-        });
         toast.success(`${account.account_id} ${t('card.codexAvailable')} (5h=${result.primary?.used_percent ?? '?'}%)`);
       } else if (result.rate_limited) {
-        if (result.primary || result.secondary) {
-          setLiveUsage({
-            ok: false, error: 'rate_limited',
-            fetched_at: result.fetched_at,
-            primary: result.primary,
-            secondary: result.secondary,
-          });
-        }
         toast.warning(`${account.account_id} ${t('card.codexRateLimited')}`);
       } else if (result.status === 401) {
         toast.error(`${account.account_id} ${t('card.tokenInvalid')}`);
@@ -133,20 +110,20 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
       toast.error(t('card.checkFailed'));
     } finally {
       setFetchingLive(false);
-      setCheckingUsage(false);
     }
-  };
+  }, [account.account_id, account.id, t]);
 
   useEffect(() => {
-    fetchAuthInfo();
-  }, [account.id, account.auth_file_path]);
+    setAuthInfo(getAccountAuthInfoCache(account.id));
+    setLiveUsage(getAccountTokenUsageCache(account.id));
+    setUsageResult(null);
+  }, [account.id, account.updated_at]);
 
-  // 账号变为活跃时自动获取实时用量
   useEffect(() => {
     if (account.is_current) {
       handleRefreshLiveUsage();
     }
-  }, [account.is_current]);
+  }, [account.is_current, handleRefreshLiveUsage]);
 
   const expiry = tokenExpiryInfo(authInfo?.token_expires_at);
   const hasAuthFile = authInfo && !authInfo.error;
@@ -171,7 +148,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
         </div>
         <div className="flex items-center gap-1">
           <button
-            onClick={() => { fetchAuthInfo(); if (account.is_current) handleRefreshLiveUsage(); }}
+            onClick={fetchAuthInfo}
             className="h-6 w-6 flex items-center justify-center rounded hover:bg-secondary/50 text-muted-foreground"
             title={t('card.refreshInfo')}
           >
@@ -182,6 +159,7 @@ export function AccountCard({ account, onSetActive, onPause, onReset, onRemove }
               <MoreHorizontal className="h-4 w-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="text-xs">
+              <DropdownMenuItem onClick={() => onEdit(account)}><Pencil className="h-3 w-3 mr-1.5" />Edit</DropdownMenuItem>
               <DropdownMenuItem onClick={() => onSetActive(account.id)}>Set Active</DropdownMenuItem>
               <DropdownMenuItem onClick={() => onPause(account.id)}>Pause</DropdownMenuItem>
               <DropdownMenuItem onClick={() => onReset(account.id)}>Reset</DropdownMenuItem>

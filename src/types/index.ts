@@ -10,7 +10,6 @@ export interface Account {
   account_id: string;
   email: string;
   auth_type: AccountType;
-  auth_file_path: string;
   status: AccountStatus;
   is_current: boolean;
   last_login_at: string;
@@ -24,6 +23,50 @@ export interface Account {
   uptime_percent: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface UsageWindow {
+  used_percent: number;
+  window_minutes: number;
+  resets_at: string | null;
+}
+
+export interface AccountRateLimit {
+  limit_requests?: string | null;
+  remaining_requests?: string | null;
+  reset_requests?: string | null;
+  limit_tokens?: string | null;
+  remaining_tokens?: string | null;
+}
+
+export interface AccountUsageSummary {
+  plan?: string;
+  is_paid?: boolean;
+  message_cap?: number | null;
+  message_cap_rollover?: string | null;
+}
+
+export interface AccountAuthInfo {
+  email?: string;
+  plan_type?: string;
+  token_expires_at?: string;
+  last_refresh?: string;
+  usage?: AccountUsageSummary | null;
+  error?: string;
+  path?: string;
+}
+
+export interface AccountTokenUsage {
+  ok: boolean;
+  status?: number;
+  rate_limited?: boolean;
+  retry_after?: string | null;
+  error?: string;
+  fetched_at?: string;
+  plan_type?: string | null;
+  primary?: UsageWindow | null;
+  secondary?: UsageWindow | null;
+  rate_limit?: AccountRateLimit | null;
 }
 
 export interface Task {

@@ -1,13 +1,13 @@
-import { useState } from 'react';
-import { Plus, FolderOpen, Info } from 'lucide-react';
+import { useState, useRef } from 'react';
+import { Plus, Upload, FileText } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Account, AccountType } from '@/types';
 import { api } from '@/lib/api';
+import { setAccountAuthInfoCache } from '@/lib/cache';
 import { toast } from 'sonner';
 import { useI18n } from '@/lib/i18n';
 
@@ -21,40 +21,80 @@ const AUTH_TYPE_LABELS: Record<AccountType, string> = {
   free: 'Free',
 };
 
-const DEFAULT_AUTH_PATH = '~/.codex/auth/';
-
 export function AddAccountDialog({ onAccountAdded }: AddAccountDialogProps) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [authFileName, setAuthFileName] = useState<string>('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [form, setForm] = useState({
     account_id: '',
     email: '',
     auth_type: 'plus' as AccountType,
-    auth_file_path: '',
+    auth_data: null as Record<string, unknown> | null,
   });
-  const [errors, setErrors] = useState<Partial<typeof form>>({});
+  const [errors, setErrors] = useState<Partial<typeof form> & { auth_data?: string }>({});
   const { t } = useI18n();
 
   const validate = () => {
-    const next: Partial<typeof form> = {};
+    const next: Partial<typeof form> & { auth_data?: string } = {};
     if (!form.account_id.trim()) next.account_id = t('addAccount.nameRequired');
     if (!form.email.trim()) next.email = t('addAccount.emailRequired');
     else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) next.email = t('addAccount.emailInvalid');
-    if (!form.auth_file_path.trim()) next.auth_file_path = t('addAccount.authPathRequired');
+    if (!form.auth_data) next.auth_data = t('addAccount.authFileRequired') || '请上传认证文件';
+    
     setErrors(next);
     return Object.keys(next).length === 0;
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    
+    setAuthFileName(file.name);
+    
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      setForm(f => ({ ...f, auth_data: data }));
+      
+      if (!form.account_id && data.tokens?.access_token) {
+        try {
+          const payload = JSON.parse(atob(data.tokens.access_token.split('.')[1]));
+          const email = payload['https://api.openai.com/profile']?.email;
+          if (email) {
+            setForm(f => ({ ...f, email }));
+          }
+        } catch { /* ignore */ }
+      }
+      
+      setErrors(prev => ({ ...prev, auth_data: undefined }));
+    } catch {
+      toast.error('无效的 JSON 文件');
+      setAuthFileName('');
+      setForm(f => ({ ...f, auth_data: null }));
+    }
   };
 
   const handleSubmit = async () => {
     if (!validate()) return;
     setLoading(true);
     try {
-      const account = await api.createAccount(form);
+      const payload = {
+        account_id: form.account_id,
+        email: form.email,
+        auth_type: form.auth_type,
+        auth_data: form.auth_data,
+      };
+      
+      const account = await api.createAccount(payload);
+      const authInfo = await api.getAccountAuthInfo(account.id).catch(() => null);
+      if (authInfo) {
+        setAccountAuthInfoCache(account.id, authInfo);
+      }
       onAccountAdded(account);
       toast.success(t('addAccount.success', { name: form.account_id }));
       setOpen(false);
-      setForm({ account_id: '', email: '', auth_type: 'plus', auth_file_path: '' });
-      setErrors({});
+      resetForm();
     } catch (error) {
       toast.error((error as Error).message);
     } finally {
@@ -62,15 +102,10 @@ export function AddAccountDialog({ onAccountAdded }: AddAccountDialogProps) {
     }
   };
 
-  const handleAuthPathSuggest = () => {
-    if (form.account_id) {
-      setForm(f => ({
-        ...f,
-        auth_file_path: `${DEFAULT_AUTH_PATH}${f.account_id.toLowerCase().replace(/[^a-z0-9]/g, '_')}.json`,
-      }));
-    } else {
-      toast.info(t('addAccount.nameRequired'));
-    }
+  const resetForm = () => {
+    setForm({ account_id: '', email: '', auth_type: 'plus', auth_data: null });
+    setErrors({});
+    setAuthFileName('');
   };
 
   return (
@@ -83,7 +118,7 @@ export function AddAccountDialog({ onAccountAdded }: AddAccountDialogProps) {
         <span className="text-xs font-medium">{t('card.addAccount')}</span>
       </button>
 
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog open={open} onOpenChange={(v) => { setOpen(v); if (!v) resetForm(); }}>
         <DialogContent className="sm:max-w-[480px]">
           <DialogHeader>
             <DialogTitle>{t('addAccount.title')}</DialogTitle>
@@ -133,45 +168,41 @@ export function AddAccountDialog({ onAccountAdded }: AddAccountDialogProps) {
               </Select>
             </div>
 
-            {/* Auth File Path */}
+            {/* Auth File Upload */}
             <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5">
-                <Label htmlFor="auth_file_path">{t('addAccount.authPath')} <span className="text-destructive">*</span></Label>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Info className="h-3.5 w-3.5 text-muted-foreground cursor-help" />
-                  </TooltipTrigger>
-                  <TooltipContent className="max-w-[260px] text-xs">
-                    {t('addAccount.authHint')}
-                  </TooltipContent>
-                </Tooltip>
+              <Label>认证文件 <span className="text-destructive">*</span></Label>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json"
+                onChange={handleFileChange}
+                className="hidden"
+              />
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                className="border-2 border-dashed border-border rounded-lg p-4 text-center cursor-pointer hover:border-primary/50 hover:bg-primary/5 transition-colors"
+              >
+                {authFileName ? (
+                  <div className="flex items-center justify-center gap-2 text-sm">
+                    <FileText className="h-4 w-4 text-primary" />
+                    <span>{authFileName}</span>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-1 text-muted-foreground">
+                    <Upload className="h-6 w-6" />
+                    <span className="text-xs">点击上传 auth.json 文件</span>
+                  </div>
+                )}
               </div>
-              <div className="flex gap-2">
-                <Input
-                  id="auth_file_path"
-                  placeholder="~/.codex/auth/myaccount1.json"
-                  value={form.auth_file_path}
-                  onChange={e => setForm(f => ({ ...f, auth_file_path: e.target.value }))}
-                  className="flex-1"
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  onClick={handleAuthPathSuggest}
-                >
-                  <FolderOpen className="h-4 w-4" />
-                </Button>
-              </div>
-              {errors.auth_file_path && <p className="text-xs text-destructive">{errors.auth_file_path}</p>}
+              {errors.auth_data && <p className="text-xs text-destructive">{errors.auth_data}</p>}
               <p className="text-xs text-muted-foreground">
-                {t('addAccount.authHint')}
+                上传 ~/.codex/auth.json 文件，token 将安全存储在数据库中
               </p>
             </div>
           </div>
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)} disabled={loading}>
+            <Button variant="outline" onClick={() => { setOpen(false); resetForm(); }} disabled={loading}>
               {t('addAccount.cancel')}
             </Button>
             <Button onClick={handleSubmit} disabled={loading}>

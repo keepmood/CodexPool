@@ -25,7 +25,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   listAccounts: () => request<Account[]>('/api/accounts'),
-  createAccount: (payload: Pick<Account, 'account_id' | 'email' | 'auth_type' | 'auth_file_path'>) => request<Account>('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  getAccount: (id: string) => request<Account>(`/api/accounts/${id}`),
+  createAccount: (payload: Pick<Account, 'account_id' | 'email' | 'auth_type'> & { auth_data?: Record<string, unknown> }) => request<Account>('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  updateAccount: (id: string, payload: Partial<Pick<Account, 'account_id' | 'email' | 'auth_type'>> & { auth_data?: Record<string, unknown> }) => request<Account>(`/api/accounts/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   updateAccountAction: (id: string, action: 'setActive' | 'pause' | 'reset') => request<Account>(`/api/accounts/${id}`, { method: 'PATCH', body: JSON.stringify({ action }) }),
   deleteAccount: (id: string) => request<void>(`/api/accounts/${id}`, { method: 'DELETE' }),
   clearAllAccounts: () => request<void>('/api/accounts', { method: 'DELETE' }),

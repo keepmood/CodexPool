@@ -6,11 +6,18 @@ import path from 'path';
 import os from 'os';
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import fetch from 'node-fetch';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { config } from './config.js';
 import { initDatabase } from './init-db.js';
 import { pool } from './db.js';
 
 const execAsync = promisify(exec);
+
+function getProxyAgent() {
+  if (!config.proxy.enabled) return undefined;
+  return new HttpsProxyAgent(`http://${config.proxy.host}:${config.proxy.port}`);
+}
 
 // ─────────────────────────────────────────────
 // 工具函数
@@ -46,23 +53,19 @@ function decodeJwtPayload(token) {
 }
 
 /**
- * 切换账号时，将目标账号的 auth 文件复制到 Codex 的默认 auth 位置
- * Codex CLI 默认读取 ~/.codex/auth.json（无账号名后缀）
+ * 将 auth_data 写入 ~/.codex/auth.json
  */
-async function switchAuthFile(authFilePath) {
-  if (!authFilePath) return { ok: false, reason: 'auth_file_path 为空' };
+async function switchAuthData(authData) {
+  if (!authData) return { ok: false, reason: 'auth_data 为空' };
 
-  const src = expandPath(authFilePath);
   const defaultAuthDir = path.join(os.homedir(), '.codex');
   const dest = path.join(defaultAuthDir, 'auth.json');
 
   try {
-    await fs.access(src);
     await fs.mkdir(defaultAuthDir, { recursive: true });
-    await fs.copyFile(src, dest);
+    await fs.writeFile(dest, JSON.stringify(authData, null, 2));
 
-    // 同步更新 OpenClaw 的 auth-profiles.json
-    const openclawResult = await syncOpenClawAuth(src);
+    const openclawResult = await syncOpenClawAuth(null, authData);
     return { ok: true, dest, openclaw: openclawResult };
   } catch (err) {
     return { ok: false, reason: err.message };
@@ -73,7 +76,7 @@ async function switchAuthFile(authFilePath) {
  * 将账号的 OAuth token 同步到 OpenClaw 的 auth-profiles.json
  * 这样 OpenClaw 重启后就会用新账号
  */
-async function syncOpenClawAuth(authFileSrc) {
+async function syncOpenClawAuth(authFileSrc, authDataOverride = null) {
   const openclawAuthPath = path.join(os.homedir(), '.openclaw', 'agents', 'main', 'agent', 'auth-profiles.json');
 
   try {
@@ -83,11 +86,15 @@ async function syncOpenClawAuth(authFileSrc) {
   }
 
   try {
-    // 读取源 auth 文件
-    const authData = JSON.parse(await fs.readFile(authFileSrc, 'utf8'));
+    let authData = authDataOverride;
+    if (!authData && authFileSrc) {
+      authData = JSON.parse(await fs.readFile(authFileSrc, 'utf8'));
+    }
+    if (!authData) return { ok: false, reason: 'no auth data provided' };
+    
     const accessToken = authData.tokens?.access_token;
     const refreshToken = authData.tokens?.refresh_token;
-    if (!accessToken) return { ok: false, reason: 'no access_token in auth file' };
+    if (!accessToken) return { ok: false, reason: 'no access_token in auth data' };
 
     // 从 JWT 解析 accountId 和过期时间
     const payload = decodeJwtPayload(accessToken);
@@ -264,10 +271,17 @@ function startAuthFileWatcher() {
             // 重新获取当前活跃账号并覆写回来
             const [activeRows] = await pool.query("SELECT * FROM accounts WHERE is_current = TRUE LIMIT 1");
             if (activeRows.length) {
-              const authFilePath = expandPath(activeRows[0].auth_file_path);
-              await syncOpenClawAuth(authFilePath);
-              // 再次重载 OpenClaw
-              await reloadOpenClaw();
+              const activeAccount = activeRows[0];
+              let authData = null;
+              if (activeAccount.auth_data) {
+                try {
+                  authData = typeof activeAccount.auth_data === 'string' ? JSON.parse(activeAccount.auth_data) : activeAccount.auth_data;
+                } catch { /* ignore */ }
+              }
+              if (authData) {
+                await syncOpenClawAuth(null, authData);
+                await reloadOpenClaw();
+              }
             }
           }
         } catch { /* 文件解析失败，忽略 */ }
@@ -281,7 +295,7 @@ function startAuthFileWatcher() {
 
 async function createLog({ accountId = null, level = 'info', message }) {
   await pool.execute(
-    'INSERT INTO logs (id, account_id, level, message, created_at) VALUES (?, ?, ?, ?, NOW())',
+    'INSERT INTO logs (id, account_id, level, message, created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)',
     [crypto.randomUUID(), accountId, level, message],
   );
 }
@@ -336,21 +350,31 @@ function pickNextAccount(allAccounts, currentId, strategy = 'round_robin') {
  * 执行账号切换的通用逻辑（更新数据库 + 切换 auth 文件 + 重载 OpenClaw）
  */
 async function performAccountSwitch(nextAccount, reason) {
-  await switchAuthFile(nextAccount.auth_file_path);
-  await pool.execute("UPDATE accounts SET is_current = FALSE, status = CASE WHEN status = 'active' THEN 'idle' ELSE status END, updated_at = NOW()");
-  await pool.execute("UPDATE accounts SET is_current = TRUE, status = 'active', updated_at = NOW() WHERE id = ?", [nextAccount.id]);
+  let authData = null;
+  
+  if (nextAccount.auth_data) {
+    try {
+      authData = typeof nextAccount.auth_data === 'string' ? JSON.parse(nextAccount.auth_data) : nextAccount.auth_data;
+    } catch { /* 忽略 */ }
+  }
+  
+  if (!authData) {
+    console.error(`[performAccountSwitch] 账号 ${nextAccount.account_id} 没有 auth_data`);
+    return;
+  }
+  
+  await switchAuthData(authData);
+  
+  await pool.execute("UPDATE accounts SET is_current = FALSE, status = CASE WHEN status = 'active' THEN 'idle' ELSE status END, updated_at = CURRENT_TIMESTAMP");
+  await pool.execute("UPDATE accounts SET is_current = TRUE, status = 'active', updated_at = CURRENT_TIMESTAMP WHERE id = ?", [nextAccount.id]);
   await createLog({ accountId: nextAccount.id, message: reason });
 
-  // 从 auth 文件中获取 accountId 用于文件监控
   try {
-    const authFilePath = expandPath(nextAccount.auth_file_path);
-    const authData = JSON.parse(await fs.readFile(authFilePath, 'utf8'));
     const payload = decodeJwtPayload(authData.tokens?.access_token);
     const accId = payload?.['https://api.openai.com/auth']?.chatgpt_account_id;
     if (accId) setExpectedAccountId(accId);
   } catch { /* 忽略 */ }
 
-  // 重载 OpenClaw，确保它使用新 token
   const reloadResult = await reloadOpenClaw();
   if (reloadResult.ok) {
     await createLog({ accountId: nextAccount.id, message: `[OpenClaw] 已重载 (${reloadResult.method})` });
@@ -368,24 +392,28 @@ async function performAccountSwitch(nextAccount, reason) {
  * 始终返回对象: { ok, error?, status?, primary_used?, secondary_used?, ... }
  */
 async function fetchUsageForAccount(account) {
-  const authFilePath = expandPath(account.auth_file_path);
-  try {
-    await fs.access(authFilePath);
-  } catch {
-    return { ok: false, error: 'auth_file_not_found' };
+  let authData = null;
+  
+  if (account.auth_data) {
+    try {
+      authData = typeof account.auth_data === 'string' ? JSON.parse(account.auth_data) : account.auth_data;
+    } catch {
+      return { ok: false, error: 'invalid_auth_data' };
+    }
   }
-
-  let authData;
-  try {
-    authData = JSON.parse(await fs.readFile(authFilePath, 'utf8'));
-  } catch {
-    return { ok: false, error: 'invalid_auth_file' };
+  
+  if (!authData) {
+    return { ok: false, error: 'no_auth_data' };
   }
 
   const accessToken = authData.tokens?.access_token;
   if (!accessToken) return { ok: false, error: 'no_access_token' };
 
   try {
+    console.log(`[fetchUsageForAccount] 尝试获取账号 ${account.account_id} 的用量信息`);
+    
+    const proxyAgent = getProxyAgent();
+    
     const resp = await fetch('https://chatgpt.com/backend-api/codex/responses', {
       method: 'POST',
       headers: {
@@ -402,6 +430,7 @@ async function fetchUsageForAccount(account) {
         store: false,
       }),
       signal: AbortSignal.timeout(20000),
+      agent: proxyAgent,
     });
 
     // 即使 429/401 也先读 header（可能有用量数据）
@@ -413,7 +442,6 @@ async function fetchUsageForAccount(account) {
     const pMins = h.get('x-codex-primary-window-minutes');
     const sMins = h.get('x-codex-secondary-window-minutes');
     const planType = h.get('x-codex-plan-type');
-    await resp.body?.cancel().catch(() => {});
 
     const usageData = (pUsed != null || sUsed != null) ? {
       primary_used: Number(pUsed ?? 0),
@@ -437,6 +465,8 @@ async function fetchUsageForAccount(account) {
     }
     return { ok: true, ...usageData };
   } catch (err) {
+    console.error(`[fetchUsageForAccount] 账号 ${account.account_id} 获取用量失败:`, err);
+    console.error(`[fetchUsageForAccount] 错误详情:`, err.stack);
     return { ok: false, error: err.message };
   }
 }
@@ -453,7 +483,7 @@ async function handleUsageCheck(id) {
   const usage = await fetchUsageForAccount(account);
 
   if (usage.error === 'rate_limited') {
-    await pool.execute("UPDATE accounts SET status = 'rate_limited', updated_at = NOW() WHERE id = ?", [id]);
+    await pool.execute("UPDATE accounts SET status = 'rate_limited', updated_at = CURRENT_TIMESTAMP WHERE id = ?", [id]);
     await createLog({ accountId: id, level: 'warn', message: `Codex 已限额 (5h=${usage.primary_used ?? '?'}% 周=${usage.secondary_used ?? '?'}%)` });
     return {
       ok: false, rate_limited: true, status: 429,
@@ -464,7 +494,7 @@ async function handleUsageCheck(id) {
   }
 
   if (usage.error === 'token_invalid') {
-    await pool.execute("UPDATE accounts SET status = 'error', updated_at = NOW() WHERE id = ?", [id]);
+    await pool.execute("UPDATE accounts SET status = 'error', updated_at = CURRENT_TIMESTAMP WHERE id = ?", [id]);
     await createLog({ accountId: id, level: 'error', message: 'Token 已失效 (401)' });
     return { ok: false, status: 401, error: 'token_invalid' };
   }
@@ -476,7 +506,7 @@ async function handleUsageCheck(id) {
 
   // 成功：更新状态 + 返回用量
   if (account.status === 'error' || account.status === 'rate_limited') {
-    await pool.execute("UPDATE accounts SET status = 'idle', updated_at = NOW() WHERE id = ?", [id]);
+    await pool.execute("UPDATE accounts SET status = 'idle', updated_at = CURRENT_TIMESTAMP WHERE id = ?", [id]);
   }
   await createLog({ accountId: id, message: `Codex 可用 (5h=${usage.primary_used}% 周=${usage.secondary_used}%)` });
   return {
@@ -530,18 +560,90 @@ app.get('/api/accounts', asyncHandler(async (_req, res) => {
 app.post('/api/accounts', asyncHandler(async (req, res) => {
   const body = req.body;
   const id = crypto.randomUUID();
+  
+  let authDataStr = null;
+  if (body.auth_data) {
+    try {
+      if (typeof body.auth_data === 'string') {
+        JSON.parse(body.auth_data);
+        authDataStr = body.auth_data;
+      } else {
+        authDataStr = JSON.stringify(body.auth_data);
+      }
+    } catch {
+      return res.status(400).json({ message: 'auth_data 格式无效，必须是有效的 JSON' });
+    }
+  }
+  
+  if (!authDataStr) {
+    return res.status(400).json({ message: 'auth_data 是必需的' });
+  }
+  
   await pool.execute(
     `INSERT INTO accounts (
-      id, account_id, email, auth_type, auth_file_path, status, is_current,
+      id, account_id, email, auth_type, auth_data, status, is_current,
       last_login_at, total_tasks_completed, success_rate, session_start_at,
       total_session_seconds, requests_this_minute, tokens_used_percent,
       last_request_at, uptime_percent, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'idle', FALSE, NOW(), 0, 100, NOW(), 0, 0, 0, NOW(), 100, NOW(), NOW())`,
-    [id, body.account_id, body.email, body.auth_type, body.auth_file_path],
+    ) VALUES (?, ?, ?, ?, ?, 'idle', FALSE, CURRENT_TIMESTAMP, 0, 100, CURRENT_TIMESTAMP, 0, 0, 0, CURRENT_TIMESTAMP, 100, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+    [id, body.account_id, body.email, body.auth_type, authDataStr],
   );
   await createLog({ accountId: id, message: `Account ${body.account_id} added` });
   const [rows] = await pool.execute('SELECT * FROM accounts WHERE id = ?', [id]);
   res.status(201).json(mapAccount(rows[0]));
+}));
+
+app.put('/api/accounts/:id', asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const body = req.body;
+  
+  const [existingRows] = await pool.execute('SELECT * FROM accounts WHERE id = ?', [id]);
+  if (existingRows.length === 0) {
+    return res.status(404).json({ message: '账号不存在' });
+  }
+  
+  const updates = [];
+  const values = [];
+  
+  if (body.account_id !== undefined) {
+    updates.push('account_id = ?');
+    values.push(body.account_id);
+  }
+  if (body.email !== undefined) {
+    updates.push('email = ?');
+    values.push(body.email);
+  }
+  if (body.auth_type !== undefined) {
+    updates.push('auth_type = ?');
+    values.push(body.auth_type);
+  }
+  if (body.auth_data !== undefined) {
+    updates.push('auth_data = ?');
+    try {
+      let authDataStr = null;
+      if (body.auth_data) {
+        if (typeof body.auth_data === 'string') {
+          JSON.parse(body.auth_data);
+          authDataStr = body.auth_data;
+        } else {
+          authDataStr = JSON.stringify(body.auth_data);
+        }
+      }
+      values.push(authDataStr);
+    } catch {
+      return res.status(400).json({ message: 'auth_data 格式无效' });
+    }
+  }
+  
+  if (updates.length > 0) {
+    updates.push('updated_at = CURRENT_TIMESTAMP');
+    values.push(id);
+    await pool.execute(`UPDATE accounts SET ${updates.join(', ')} WHERE id = ?`, values);
+  }
+  
+  await createLog({ accountId: id, message: `Account updated` });
+  const [rows] = await pool.execute('SELECT * FROM accounts WHERE id = ?', [id]);
+  res.json(mapAccount(rows[0]));
 }));
 
 app.patch('/api/accounts/:id', asyncHandler(async (req, res) => {
@@ -558,11 +660,11 @@ app.patch('/api/accounts/:id', asyncHandler(async (req, res) => {
     // 复用 performAccountSwitch()，避免逻辑重复
     await performAccountSwitch(targetAccount, `手动切换至 ${targetAccount.account_id}`);
   } else if (action === 'pause') {
-    await pool.execute("UPDATE accounts SET status = 'idle', is_current = FALSE, updated_at = NOW() WHERE id = ?", [id]);
+    await pool.execute("UPDATE accounts SET status = 'idle', is_current = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [id]);
     await createLog({ accountId: id, level: 'warn', message: 'Account paused' });
   } else if (action === 'reset') {
     await pool.execute(
-      'UPDATE accounts SET status = ?, requests_this_minute = 0, tokens_used_percent = 0, updated_at = NOW() WHERE id = ?',
+      'UPDATE accounts SET status = ?, requests_this_minute = 0, tokens_used_percent = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
       ['idle', id],
     );
     await createLog({ accountId: id, message: 'Account reset' });
@@ -591,25 +693,34 @@ app.delete('/api/accounts', asyncHandler(async (_req, res) => {
 }));
 
 // 读取账号 auth 文件，解析邮箱 / 套餐 / token 有效期 / OpenAI 用量
+app.get('/api/accounts/:id', asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const [rows] = await pool.execute('SELECT * FROM accounts WHERE id = ?', [id]);
+  if (rows.length === 0) {
+    return res.status(404).json({ message: '账号不存在' });
+  }
+  res.json(mapAccount(rows[0]));
+}));
+
 app.get('/api/accounts/:id/auth-info', asyncHandler(async (req, res) => {
   const { id } = req.params;
   const [rows] = await pool.execute('SELECT * FROM accounts WHERE id = ?', [id]);
   if (!rows.length) return res.status(404).json({ message: '账号不存在' });
 
   const account = rows[0];
-  const authFilePath = expandPath(account.auth_file_path);
-
-  try {
-    await fs.access(authFilePath);
-  } catch {
-    return res.json({ error: 'auth_file_not_found', path: account.auth_file_path });
+  
+  let authData = null;
+  
+  if (account.auth_data) {
+    try {
+      authData = typeof account.auth_data === 'string' ? JSON.parse(account.auth_data) : account.auth_data;
+    } catch {
+      return res.json({ error: 'invalid_auth_data' });
+    }
   }
-
-  let authData;
-  try {
-    authData = JSON.parse(await fs.readFile(authFilePath, 'utf8'));
-  } catch {
-    return res.json({ error: 'invalid_auth_file' });
+  
+  if (!authData) {
+    return res.json({ error: 'no_auth_data' });
   }
 
   const idToken = authData.tokens?.id_token;
@@ -642,6 +753,8 @@ app.get('/api/accounts/:id/auth-info', asyncHandler(async (req, res) => {
   let usage = null;
   if (accessToken) {
     try {
+      const proxyAgent = getProxyAgent();
+      
       const resp = await fetch('https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27', {
         headers: {
           'Authorization': `Bearer ${accessToken}`,
@@ -649,6 +762,7 @@ app.get('/api/accounts/:id/auth-info', asyncHandler(async (req, res) => {
           'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
         },
         signal: AbortSignal.timeout(6000),
+        agent: proxyAgent,
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -718,7 +832,7 @@ app.post('/api/tasks', asyncHandler(async (req, res) => {
     `INSERT INTO tasks (
       id, description, assigned_account_id, status, priority, result,
       error_message, retry_count, created_at, started_at, completed_at
-    ) VALUES (?, ?, ?, 'queued', ?, NULL, NULL, 0, NOW(), NULL, NULL)`,
+    ) VALUES (?, ?, ?, 'queued', ?, NULL, NULL, 0, CURRENT_TIMESTAMP, NULL, NULL)`,
     [id, description, assignedAccountId, priority],
   );
   await createLog({ accountId: assignedAccountId, message: `Task created: ${description}` });
@@ -809,7 +923,7 @@ app.put('/api/settings', asyncHandler(async (req, res) => {
       rate_limit_buffer = ?, max_concurrent_tasks = ?, global_rate_limit = ?,
       auto_retry = ?, max_retries = ?, task_timeout_minutes = ?, auto_dispatch = ?,
       openclaw_endpoint = ?, openclaw_api_key = ?, codex_path = ?, trae_path = ?,
-      mode = ?, auto_launch = ?, updated_at = NOW()
+      mode = ?, auto_launch = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = 1`,
     [
       body.strategy,
@@ -861,7 +975,7 @@ app.post('/api/actions/rotate', asyncHandler(async (_req, res) => {
 }));
 
 app.post('/api/actions/pause-all', asyncHandler(async (_req, res) => {
-  await pool.execute("UPDATE accounts SET status = 'idle', is_current = FALSE, updated_at = NOW()");
+  await pool.execute("UPDATE accounts SET status = 'idle', is_current = FALSE, updated_at = CURRENT_TIMESTAMP");
   await createLog({ level: 'warn', message: 'All accounts paused' });
   res.status(204).end();
 }));
@@ -871,21 +985,20 @@ app.post('/api/actions/health-check', asyncHandler(async (_req, res) => {
   const results = [];
 
   for (const account of accounts) {
-    const authFilePath = expandPath(account.auth_file_path);
-    let fileOk = false;
+    let authOk = false;
     let tokenValid = false;
     let tokenExpiresAt = null;
+    let authData = null;
 
-    // 1. 检查 auth 文件是否存在
-    try {
-      await fs.access(authFilePath);
-      fileOk = true;
-    } catch { /* file missing */ }
-
-    // 2. 检查 token 是否过期
-    if (fileOk) {
+    if (account.auth_data) {
       try {
-        const authData = JSON.parse(await fs.readFile(authFilePath, 'utf8'));
+        authData = typeof account.auth_data === 'string' ? JSON.parse(account.auth_data) : account.auth_data;
+        authOk = true;
+      } catch { /* parse error */ }
+    }
+    
+    if (authData) {
+      try {
         const accessToken = authData.tokens?.access_token;
         if (accessToken) {
           const payload = decodeJwtPayload(accessToken);
@@ -897,41 +1010,46 @@ app.post('/api/actions/health-check', asyncHandler(async (_req, res) => {
       } catch { /* parse error */ }
     }
 
-    // 3. 如果文件缺失或 token 已过期，标记为 error
-    if (!fileOk || !tokenValid) {
-      await pool.execute("UPDATE accounts SET status = 'error', updated_at = NOW() WHERE id = ?", [account.id]);
+    if (!authOk || !tokenValid) {
+      await pool.execute("UPDATE accounts SET status = 'error', updated_at = CURRENT_TIMESTAMP WHERE id = ?", [account.id]);
       await createLog({
         accountId: account.id,
         level: 'warn',
-        message: `[健康检查] ${!fileOk ? 'Auth 文件不存在' : 'Token 已过期'}`,
+        message: `[健康检查] ${!authOk ? 'Auth 数据不存在' : 'Token 已过期'}`,
       });
     } else if (account.status === 'error') {
-      // token 有效但状态是 error，恢复为 idle
-      await pool.execute("UPDATE accounts SET status = 'idle', updated_at = NOW() WHERE id = ?", [account.id]);
+      await pool.execute("UPDATE accounts SET status = 'idle', updated_at = CURRENT_TIMESTAMP WHERE id = ?", [account.id]);
       await createLog({ accountId: account.id, message: '[健康检查] 状态已恢复' });
     }
 
     results.push({
       id: account.id,
       account_id: account.account_id,
-      file_ok: fileOk,
+      auth_ok: authOk,
       token_valid: tokenValid,
       token_expires_at: tokenExpiresAt,
     });
   }
 
-  const healthy = results.filter(r => r.file_ok && r.token_valid).length;
+  const healthy = results.filter(r => r.auth_ok && r.token_valid).length;
   await createLog({ level: 'info', message: `[健康检查] ${healthy}/${results.length} 个账号健康` });
-  res.json({ ok: true, total: results.length, healthy, accounts: results });
+  res.json({ ok: true, totalAccounts: results.length, healthy, accounts: results });
 }));
 
 // 手动重载/重启 OpenClaw
 app.post('/api/actions/restart-openclaw', asyncHandler(async (_req, res) => {
-  // 先确保 auth-profiles.json 是最新的
   const [activeRows] = await pool.query("SELECT * FROM accounts WHERE is_current = TRUE LIMIT 1");
   if (activeRows.length) {
-    const authFilePath = expandPath(activeRows[0].auth_file_path);
-    await syncOpenClawAuth(authFilePath);
+    const activeAccount = activeRows[0];
+    let authData = null;
+    if (activeAccount.auth_data) {
+      try {
+        authData = typeof activeAccount.auth_data === 'string' ? JSON.parse(activeAccount.auth_data) : activeAccount.auth_data;
+      } catch { /* ignore */ }
+    }
+    if (authData) {
+      await syncOpenClawAuth(null, authData);
+    }
   }
 
   const result = await reloadOpenClaw();
@@ -1111,6 +1229,16 @@ app.get('/api/codex-usage', asyncHandler(async (_req, res) => {
     token_usage: tokenUsage,
   });
 }));
+
+// ─── Static files (for production) ───
+
+const distPath = path.join(process.cwd(), 'dist');
+if (fsSync.existsSync(distPath)) {
+  app.use(express.static(distPath));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(distPath, 'index.html'));
+  });
+}
 
 // ─── Error handler ───
 
